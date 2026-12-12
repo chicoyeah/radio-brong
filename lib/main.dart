@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
 
+import 'package:audioplayers/audioplayers.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
@@ -291,6 +292,7 @@ class RadioBrongHome extends StatefulWidget {
 class _RadioBrongHomeState extends State<RadioBrongHome>
     with WidgetsBindingObserver {
   late final String _selectedLogo;
+  final AudioPlayer _pirateIntroPlayer = AudioPlayer();
 
   static const String _introPlaylistUrl =
       'https://www.youtube.com/playlist?list=PLBr8N5C2sDZI';
@@ -336,6 +338,9 @@ class _RadioBrongHomeState extends State<RadioBrongHome>
     WidgetsBinding.instance.addObserver(this);
     unawaited(_setScreenAwake(true));
     _initLogo();
+    if (_selectedLogo == 'assets/brongpirate.png') {
+      unawaited(_playPirateIntro());
+    }
     _initWebView();
     _initPreloadWebView();
     _listenToMediaButtons();
@@ -364,8 +369,11 @@ class _RadioBrongHomeState extends State<RadioBrongHome>
   }
 
   void _initLogo() {
-    if (Random().nextDouble() < 0.002) {
+    final logoRoll = Random().nextDouble();
+    if (logoRoll < 0.002) {
       _selectedLogo = 'assets/RedioBrung.gif';
+    } else if (logoRoll < 0.002 + 1 / 137500) {
+      _selectedLogo = 'assets/brongpirate.png';
     } else {
       final now = DateTime.now();
       if (now.month == 12) {
@@ -388,11 +396,24 @@ class _RadioBrongHomeState extends State<RadioBrongHome>
     }
   }
 
+  Future<void> _playPirateIntro() async {
+    try {
+      await _pirateIntroPlayer.play(AssetSource('brongpirate.mp3'));
+    } catch (error, stackTrace) {
+      debugPrint(
+        'Impossibile riprodurre l’audio iniziale Brong Pirate: $error',
+      );
+      debugPrintStack(stackTrace: stackTrace);
+    }
+  }
+
   bool get _isChristmas => _selectedLogo == 'assets/Brongmas.png';
   bool get _isValentine => _selectedLogo == 'assets/Brongvalentino.png';
   bool get _isHalloween => _selectedLogo == 'assets/Brongween.png';
+  bool get _isPirate => _selectedLogo == 'assets/brongpirate.png';
 
   Color get _seasonalPrimaryColor {
+    if (_isPirate) return const Color(0xFFD4AF37);
     if (_isChristmas) return const Color(0xFFB71C1C);
     if (_isValentine) return const Color(0xFFD81B60);
     if (_isHalloween) return const Color(0xFFFF9800);
@@ -400,6 +421,7 @@ class _RadioBrongHomeState extends State<RadioBrongHome>
   }
 
   Color get _seasonalSecondaryColor {
+    if (_isPirate) return const Color(0xFFFFD700);
     if (_isChristmas) return const Color(0xFF43A047);
     if (_isValentine) return const Color(0xFFFF80AB);
     if (_isHalloween) return const Color(0xFF6A1B9A);
@@ -407,6 +429,7 @@ class _RadioBrongHomeState extends State<RadioBrongHome>
   }
 
   Color get _seasonalSurfaceColor {
+    if (_isPirate) return const Color(0xFF211A0B);
     if (_isChristmas) return const Color(0xFF0D170F);
     if (_isValentine) return const Color(0xFF2F0B1B);
     if (_isHalloween) return const Color(0xFF1A0F07);
@@ -414,6 +437,7 @@ class _RadioBrongHomeState extends State<RadioBrongHome>
   }
 
   Color get _seasonalBackgroundColor {
+    if (_isPirate) return const Color(0xFF151006);
     if (_isChristmas) return const Color(0xFF09130B);
     if (_isValentine) return const Color(0xFF19080F);
     if (_isHalloween) return const Color(0xFF130C08);
@@ -421,6 +445,7 @@ class _RadioBrongHomeState extends State<RadioBrongHome>
   }
 
   Color get _seasonalButtonColor {
+    if (_isPirate) return const Color(0xFFC99700);
     if (_isChristmas) return const Color(0xFF00897B);
     if (_isValentine) return const Color(0xFFD81B60);
     if (_isHalloween) return const Color(0xFFFF6D00);
@@ -1364,8 +1389,8 @@ class _RadioBrongHomeState extends State<RadioBrongHome>
       if (lastState == state.playing) return;
       lastState = state.playing;
 
-      if (_currentIndex >= 0 &&
-          _currentIndex < _tracks.length &&
+      if (_currentIndex < 0 ||
+          _currentIndex >= _tracks.length ||
           _tracks[_currentIndex].localPath != null) {
         return;
       }
@@ -1466,6 +1491,7 @@ class _RadioBrongHomeState extends State<RadioBrongHome>
     _videoStateTimer?.cancel();
     _connectivitySubscription?.cancel();
     _localVideoController?.dispose();
+    unawaited(_pirateIntroPlayer.dispose());
     _audioHandler.disposePlayer();
     super.dispose();
   }
@@ -2649,18 +2675,31 @@ class _RadioBrongHomeState extends State<RadioBrongHome>
         }
         await _playCurrent();
       } else if (!_isProcessing) {
+        setState(() {
+          _currentIndex = -1;
+          _isTransitioning = true;
+        });
         await _clearPreload();
         final hadSoundCloudPlayer = _soundCloudPlayerActive;
         if (hadSoundCloudPlayer) {
-          unawaited(_stopSoundCloudPlayer());
+          await _stopSoundCloudPlayer();
         } else {
-          unawaited(_loadBlankWebView());
+          try {
+            await _webViewController.runJavaScript(
+              "document.querySelector('video')?.pause();",
+            );
+          } catch (error) {
+            debugPrint(
+              'Impossibile mettere in pausa il video terminato: $error',
+            );
+          }
+          await _loadBlankWebView();
         }
         await _stopAndDisposeLocalVideo();
         await _checkpointStorage.clearCheckpoint();
         if (mounted) {
           setState(() {
-            _currentIndex = -1;
+            _isTransitioning = false;
             _checkpoint = null;
             _hasCheckpoint = false;
           });
