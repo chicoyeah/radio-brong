@@ -317,6 +317,7 @@ class _RadioBrongHomeState extends State<RadioBrongHome>
   List<TrackItem> _tracks = [];
   int _currentIndex = -1;
   bool _isProcessing = false;
+  bool _isOpeningParticipantSelector = false;
   bool _isTransitioning = false;
   bool _isAdvancingTrack = false;
   DateTime? _lastTrackChange;
@@ -1683,24 +1684,30 @@ class _RadioBrongHomeState extends State<RadioBrongHome>
   }
 
   Future<void> _openParticipantSelector() async {
-    if (_isProcessing) return;
-    final themeData = _seasonalThemeData;
-    final result = await Navigator.of(context).push<ParticipantSelectionResult>(
-      MaterialPageRoute(
-        builder: (context) => ParticipantSelectorPage(
-          initialList: _lastParticipants,
-          themeData: themeData,
-        ),
-        fullscreenDialog: true,
-      ),
-    );
-    if (result != null && result.participants.isNotEmpty) {
-      _lastParticipants = List.from(result.participants);
-      await _collectSongs(
-        result.participants,
-        rounds: result.rounds,
-        randomize: result.randomize,
-      );
+    if (_isProcessing || _isOpeningParticipantSelector) return;
+    _isOpeningParticipantSelector = true;
+    try {
+      final themeData = _seasonalThemeData;
+      final result = await Navigator.of(context)
+          .push<ParticipantSelectionResult>(
+            MaterialPageRoute(
+              builder: (context) => ParticipantSelectorPage(
+                initialList: _lastParticipants,
+                themeData: themeData,
+              ),
+              fullscreenDialog: true,
+            ),
+          );
+      if (result != null && result.participants.isNotEmpty) {
+        _lastParticipants = List.from(result.participants);
+        await _collectSongs(
+          result.participants,
+          rounds: result.rounds,
+          randomize: result.randomize,
+        );
+      }
+    } finally {
+      _isOpeningParticipantSelector = false;
     }
   }
 
@@ -3641,7 +3648,7 @@ class _YoutubeSearchPageState extends State<YoutubeSearchPage> {
         extractSpotifyTrackUrl(normalizedQuery) != null) {
       return;
     }
-    _suggestionDebounce = Timer(const Duration(milliseconds: 300), () {
+    _suggestionDebounce = Timer(const Duration(milliseconds: 150), () {
       _loadSuggestions(normalizedQuery, requestId);
     });
   }
