@@ -22,6 +22,7 @@ import 'package:url_launcher/url_launcher.dart';
 import 'package:video_player/video_player.dart';
 import 'package:wakelock_plus/wakelock_plus.dart';
 
+import 'audio_enhancer_storage.dart';
 import 'checkpoint_storage.dart';
 import 'spotify_utils.dart';
 import 'soundcloud_utils.dart';
@@ -329,7 +330,9 @@ class _RadioBrongHomeState extends State<RadioBrongHome>
   bool _ageRestrictedRedirectAttempted = false;
   bool _pendingAgeRestrictionLoginCheck = false;
   double _volumeBoost = 1.0;
+  bool _audioEnhancerEnabled = false;
   final CheckpointStorage _checkpointStorage = CheckpointStorage();
+  final AudioEnhancerStorage _audioEnhancerStorage = AudioEnhancerStorage();
   CheckpointData? _checkpoint;
   bool _hasCheckpoint = false;
 
@@ -348,6 +351,7 @@ class _RadioBrongHomeState extends State<RadioBrongHome>
     _startVideoStatePolling();
     _setupConnectivityListener();
     _loadCheckpoint();
+    unawaited(_loadAudioEnhancerPreference());
     _checkForAppUpdate();
   }
 
@@ -714,22 +718,7 @@ class _RadioBrongHomeState extends State<RadioBrongHome>
                         }
                       });
 
-                      if (!v._radioBoosterSetup) {
-                        v._radioBoosterSetup = true;
-                        try {
-                          const AudioContextClass = window.AudioContext || window.webkitAudioContext;
-                          const audioCtx = new AudioContextClass();
-                          const source = audioCtx.createMediaElementSource(v);
-                          const gainNode = audioCtx.createGain();
-                          source.connect(gainNode);
-                          gainNode.connect(audioCtx.destination);
-                          gainNode.gain.value = 1.0;
-                          window._radioVolumeBooster = gainNode;
-                          audioCtx.resume().catch(() => {});
-                        } catch (e) {
-                          console.log('Audio booster not available', e);
-                        }
-                      }
+                      ${_audioGraphSetupScript('v')}
 
                       // Auto-play if we are supposed to be playing
                       v.play().catch(e => {
@@ -1264,21 +1253,12 @@ class _RadioBrongHomeState extends State<RadioBrongHome>
                 FlutterRadio.postMessage('videoPaused');
               });
             }
-            if (!video._radioBoosterSetup) {
-              video._radioBoosterSetup = true;
-              try {
-                const AudioContextClass = window.AudioContext || window.webkitAudioContext;
-                const audioCtx = new AudioContextClass();
-                const source = audioCtx.createMediaElementSource(video);
-                const gainNode = audioCtx.createGain();
-                source.connect(gainNode);
-                gainNode.connect(audioCtx.destination);
-                gainNode.gain.value = ${_volumeBoost.toString()};
-                window._radioVolumeBooster = gainNode;
-                audioCtx.resume().catch(function() {});
-              } catch (error) {
-                console.log('Audio booster not available:', error);
-              }
+            ${_audioGraphSetupScript('video')}
+            if (window._radioSetAudioEnhancer) {
+              window._radioSetAudioEnhancer($_audioEnhancerEnabled);
+            }
+            if (window._radioVolumeBooster) {
+              window._radioVolumeBooster.gain.value = ${_audioEnhancerEnabled ? 1.0 : _volumeBoost};
             }
             video.play().catch(function(error) {
               console.log('Pre-buffered video play failed:', error);
@@ -1551,6 +1531,21 @@ class _RadioBrongHomeState extends State<RadioBrongHome>
       _checkpoint = checkpoint;
       _hasCheckpoint = checkpoint != null;
     });
+  }
+
+  Future<void> _loadAudioEnhancerPreference() async {
+    try {
+      final enabled = await _audioEnhancerStorage.loadEnabled();
+      if (!mounted) return;
+      setState(() {
+        _audioEnhancerEnabled = enabled;
+        if (enabled) _volumeBoost = 1.0;
+      });
+      await _applyAudioEnhancerToWebView();
+    } catch (error, stackTrace) {
+      debugPrint('Impossibile caricare la preferenza audio: $error');
+      debugPrintStack(stackTrace: stackTrace);
+    }
   }
 
   Future<void> _checkForAppUpdate() async {
@@ -2360,6 +2355,7 @@ class _RadioBrongHomeState extends State<RadioBrongHome>
   }
 
   void _setVolumeBoost(double boost) {
+    if (_audioEnhancerEnabled) return;
     setState(() {
       _volumeBoost = boost;
     });
@@ -2367,6 +2363,206 @@ class _RadioBrongHomeState extends State<RadioBrongHome>
       "window._radioVolumeBooster && (window._radioVolumeBooster.gain.value = $boost)",
     );
   }
+
+  Future<void> _setAudioEnhancerEnabled(bool enabled) async {
+    setState(() {
+      _audioEnhancerEnabled = enabled;
+      if (enabled) _volumeBoost = 1.0;
+    });
+    try {
+      await _audioEnhancerStorage.saveEnabled(enabled);
+    } catch (error, stackTrace) {
+      debugPrint('Impossibile salvare la preferenza audio: $error');
+      debugPrintStack(stackTrace: stackTrace);
+    }
+    await _applyAudioEnhancerToWebView();
+  }
+
+  Future<void> _applyAudioEnhancerToWebView() async {
+    try {
+      await _webViewController.runJavaScript('''
+        if (window._radioSetAudioEnhancer) {
+          window._radioSetAudioEnhancer($_audioEnhancerEnabled);
+        }
+        if (window._radioVolumeBooster) {
+          window._radioVolumeBooster.gain.value =
+              ${_audioEnhancerEnabled ? 1.0 : _volumeBoost};
+        }
+      ''');
+    } catch (error, stackTrace) {
+      debugPrint('Impossibile applicare l’effetto audio: $error');
+      debugPrintStack(stackTrace: stackTrace);
+    }
+  }
+
+  String _audioGraphSetupScript(String videoElement) =>
+      '''
+    if (!$videoElement._radioBoosterSetup) {
+      $videoElement._radioBoosterSetup = true;
+      try {
+        const AudioContextClass = window.AudioContext || window.webkitAudioContext;
+        const audioCtx = new AudioContextClass();
+        const source = audioCtx.createMediaElementSource($videoElement);
+        const gainNode = audioCtx.createGain();
+        const destination = audioCtx.destination;
+        const lowAnalyser = audioCtx.createAnalyser();
+        const midAnalyser = audioCtx.createAnalyser();
+        const highAnalyser = audioCtx.createAnalyser();
+        lowAnalyser.fftSize = 2048;
+        midAnalyser.fftSize = 2048;
+        highAnalyser.fftSize = 2048;
+        const lowSamples = new Float32Array(lowAnalyser.fftSize);
+        const midSamples = new Float32Array(midAnalyser.fftSize);
+        const highSamples = new Float32Array(highAnalyser.fftSize);
+        const bandMixer = audioCtx.createGain();
+        const levelGain = audioCtx.createGain();
+        const limiter = audioCtx.createDynamicsCompressor();
+        limiter.threshold.value = -2;
+        limiter.knee.value = 0;
+        limiter.ratio.value = 20;
+        limiter.attack.value = 0.003;
+        limiter.release.value = 0.15;
+        source.connect(gainNode);
+
+        const lowPass = audioCtx.createBiquadFilter();
+        lowPass.type = 'lowpass';
+        lowPass.frequency.value = 250;
+        const lowPassSecond = audioCtx.createBiquadFilter();
+        lowPassSecond.type = 'lowpass';
+        lowPassSecond.frequency.value = 250;
+        const lowCompressor = audioCtx.createDynamicsCompressor();
+        lowCompressor.threshold.value = -30;
+        lowCompressor.knee.value = 18;
+        lowCompressor.ratio.value = 4;
+        lowCompressor.attack.value = 0.005;
+        lowCompressor.release.value = 0.25;
+        const lowBandGain = audioCtx.createGain();
+        lowBandGain.gain.value = 1.18;
+        gainNode.connect(lowPass);
+        lowPass.connect(lowPassSecond);
+        lowPassSecond.connect(lowCompressor);
+        lowCompressor.connect(lowAnalyser);
+        lowAnalyser.connect(lowBandGain);
+        lowBandGain.connect(bandMixer);
+
+        const midHighPass = audioCtx.createBiquadFilter();
+        midHighPass.type = 'highpass';
+        midHighPass.frequency.value = 250;
+        const midHighPassSecond = audioCtx.createBiquadFilter();
+        midHighPassSecond.type = 'highpass';
+        midHighPassSecond.frequency.value = 250;
+        const midLowPass = audioCtx.createBiquadFilter();
+        midLowPass.type = 'lowpass';
+        midLowPass.frequency.value = 4000;
+        const midLowPassSecond = audioCtx.createBiquadFilter();
+        midLowPassSecond.type = 'lowpass';
+        midLowPassSecond.frequency.value = 4000;
+        const midCompressor = audioCtx.createDynamicsCompressor();
+        midCompressor.threshold.value = -30;
+        midCompressor.knee.value = 18;
+        midCompressor.ratio.value = 4;
+        midCompressor.attack.value = 0.005;
+        midCompressor.release.value = 0.25;
+        const midBandGain = audioCtx.createGain();
+        midBandGain.gain.value = 1.1;
+        gainNode.connect(midHighPass);
+        midHighPass.connect(midHighPassSecond);
+        midHighPassSecond.connect(midLowPass);
+        midLowPass.connect(midLowPassSecond);
+        midLowPassSecond.connect(midCompressor);
+        midCompressor.connect(midAnalyser);
+        midAnalyser.connect(midBandGain);
+        midBandGain.connect(bandMixer);
+
+        const highPass = audioCtx.createBiquadFilter();
+        highPass.type = 'highpass';
+        highPass.frequency.value = 4000;
+        const highPassSecond = audioCtx.createBiquadFilter();
+        highPassSecond.type = 'highpass';
+        highPassSecond.frequency.value = 4000;
+        const highCompressor = audioCtx.createDynamicsCompressor();
+        highCompressor.threshold.value = -30;
+        highCompressor.knee.value = 18;
+        highCompressor.ratio.value = 4;
+        highCompressor.attack.value = 0.005;
+        highCompressor.release.value = 0.25;
+        const highBandGain = audioCtx.createGain();
+        highBandGain.gain.value = 0.88;
+        gainNode.connect(highPass);
+        highPass.connect(highPassSecond);
+        highPassSecond.connect(highCompressor);
+        highCompressor.connect(highAnalyser);
+        highAnalyser.connect(highBandGain);
+        highBandGain.connect(bandMixer);
+
+        bandMixer.connect(levelGain);
+        levelGain.connect(limiter);
+        limiter.connect(destination);
+
+        window._radioVolumeBooster = gainNode;
+        let enhancerActive = false;
+        let smoothedLevelGain = 1.0;
+        window._radioSetAudioEnhancer = function(enabled) {
+          if (enhancerActive === enabled) return;
+          enhancerActive = enabled;
+          gainNode.disconnect();
+          gainNode.gain.value = enabled ? 1.0 : $_volumeBoost;
+          if (enabled) {
+            gainNode.connect(lowPass);
+            gainNode.connect(midHighPass);
+            gainNode.connect(highPass);
+            levelGain.gain.value = 1.0;
+            if (window._radioAudioEnhancerTimer) {
+              window.clearInterval(window._radioAudioEnhancerTimer);
+            }
+            window._radioAudioEnhancerTimer = window.setInterval(function() {
+              function bandRms(analyser, samples) {
+                analyser.getFloatTimeDomainData(samples);
+                let sumSquares = 0;
+                for (let i = 0; i < samples.length; i++) {
+                  sumSquares += samples[i] * samples[i];
+                }
+                return Math.sqrt(sumSquares / samples.length);
+              }
+              const lowRms = bandRms(lowAnalyser, lowSamples);
+              const midRms = bandRms(midAnalyser, midSamples);
+              const highRms = bandRms(highAnalyser, highSamples);
+              const weightedRms = Math.sqrt(
+                lowRms * lowRms * 0.8 +
+                midRms * midRms +
+                highRms * highRms * 1.2
+              );
+              const targetRms = 0.126;
+              const desiredGain = weightedRms < 0.00025
+                ? 1.0
+                : Math.max(0.0316, Math.min(31.6, targetRms / weightedRms));
+              const timeConstant = desiredGain > smoothedLevelGain ? 0.45 : 0.18;
+              smoothedLevelGain += (desiredGain - smoothedLevelGain) *
+                  (1 - Math.exp(-0.1 / timeConstant));
+              levelGain.gain.setTargetAtTime(
+                smoothedLevelGain,
+                audioCtx.currentTime,
+                0.08
+              );
+            }, 100);
+          } else {
+            if (window._radioAudioEnhancerTimer) {
+              window.clearInterval(window._radioAudioEnhancerTimer);
+              window._radioAudioEnhancerTimer = null;
+            }
+            smoothedLevelGain = 1.0;
+            levelGain.gain.setTargetAtTime(1.0, audioCtx.currentTime, 0.08);
+            gainNode.connect(destination);
+          }
+          window._radioAudioEnhancerEnabled = enabled;
+        };
+        window._radioSetAudioEnhancer($_audioEnhancerEnabled);
+        audioCtx.resume().catch(function() {});
+      } catch (error) {
+        console.log('Audio processing not available:', error);
+      }
+    }
+  ''';
 
   Future<void> _openVolumeBoosterSheet() async {
     await showModalBottomSheet(
@@ -2378,6 +2574,7 @@ class _RadioBrongHomeState extends State<RadioBrongHome>
       ),
       builder: (context) {
         double localBoost = _volumeBoost;
+        bool localEnhancerEnabled = _audioEnhancerEnabled;
         return StatefulBuilder(
           builder: (context, setSheetState) {
             return SafeArea(
@@ -2429,9 +2626,33 @@ class _RadioBrongHomeState extends State<RadioBrongHome>
                       label: 'x${localBoost.toStringAsFixed(2)}',
                       activeColor: _seasonalButtonColor,
                       inactiveColor: _seasonalButtonColor.withOpacity(0.4),
-                      onChanged: (value) {
-                        setSheetState(() => localBoost = value);
-                        _setVolumeBoost(value);
+                      onChanged: localEnhancerEnabled
+                          ? null
+                          : (value) {
+                              setSheetState(() => localBoost = value);
+                              _setVolumeBoost(value);
+                            },
+                    ),
+                    const SizedBox(height: 12),
+                    CheckboxListTile(
+                      contentPadding: EdgeInsets.zero,
+                      value: localEnhancerEnabled,
+                      activeColor: _seasonalButtonColor,
+                      checkColor: Colors.white,
+                      title: const Text(
+                        'BrongySurroundHaudioEnhancer™',
+                        style: TextStyle(
+                          color: Colors.white,
+                          fontStyle: FontStyle.italic,
+                        ),
+                      ),
+                      onChanged: (enabled) {
+                        if (enabled == null) return;
+                        setSheetState(() {
+                          localEnhancerEnabled = enabled;
+                          if (enabled) localBoost = 1.0;
+                        });
+                        unawaited(_setAudioEnhancerEnabled(enabled));
                       },
                     ),
                     const SizedBox(height: 10),
