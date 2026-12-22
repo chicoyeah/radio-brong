@@ -283,6 +283,119 @@ class RadioBrongApp extends StatelessWidget {
   }
 }
 
+class SnowfallOverlay extends StatefulWidget {
+  const SnowfallOverlay({super.key});
+
+  @override
+  State<SnowfallOverlay> createState() => _SnowfallOverlayState();
+}
+
+class _SnowfallOverlayState extends State<SnowfallOverlay>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _controller;
+  late final List<_Snowflake> _flakes;
+
+  @override
+  void initState() {
+    super.initState();
+    final random = Random(23);
+    _flakes = List.generate(
+      52,
+      (_) => _Snowflake(
+        x: random.nextDouble(),
+        y: random.nextDouble(),
+        radius: 0.8 + random.nextDouble() * 1.8,
+        speed: random.nextInt(2) == 0 ? 1.0 : 2.0,
+        drift: 0.008 + random.nextDouble() * 0.018,
+        phase: random.nextDouble() * 2 * pi,
+        opacity: 0.2 + random.nextDouble() * 0.45,
+      ),
+    );
+    _controller = AnimationController(
+      vsync: this,
+      duration: const Duration(seconds: 18),
+    )..repeat();
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return IgnorePointer(
+      child: CustomPaint(
+        painter: _SnowfallPainter(_controller, _flakes),
+        child: const SizedBox.expand(),
+      ),
+    );
+  }
+}
+
+class _Snowflake {
+  const _Snowflake({
+    required this.x,
+    required this.y,
+    required this.radius,
+    required this.speed,
+    required this.drift,
+    required this.phase,
+    required this.opacity,
+  });
+
+  final double x;
+  final double y;
+  final double radius;
+  final double speed;
+  final double drift;
+  final double phase;
+  final double opacity;
+}
+
+class _SnowfallPainter extends CustomPainter {
+  _SnowfallPainter(this.animation, this.flakes) : super(repaint: animation);
+
+  final Animation<double> animation;
+  final List<_Snowflake> flakes;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final progress = animation.value;
+    for (final flake in flakes) {
+      final y = (flake.y + progress * flake.speed) % 1 * size.height;
+      final x =
+          (flake.x + sin(progress * 2 * pi + flake.phase) * flake.drift) *
+          size.width;
+      final paint = Paint()
+        ..color = Color.fromRGBO(255, 255, 255, flake.opacity);
+      paint
+        ..strokeWidth = max(0.5, flake.radius * 0.3).toDouble()
+        ..strokeCap = StrokeCap.round;
+      final center = Offset(x, y);
+      for (var arm = 0; arm < 6; arm++) {
+        final angle = arm * pi / 3;
+        final direction = Offset(cos(angle), sin(angle));
+        final armEnd = center + direction * flake.radius;
+        canvas.drawLine(center, armEnd, paint);
+
+        final branchStart = center + direction * flake.radius * 0.55;
+        for (final side in [-1, 1]) {
+          final branchAngle = angle + side * pi / 4;
+          final branchEnd =
+              branchStart +
+              Offset(cos(branchAngle), sin(branchAngle)) * flake.radius * 0.35;
+          canvas.drawLine(branchStart, branchEnd, paint);
+        }
+      }
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant _SnowfallPainter oldDelegate) => false;
+}
+
 class RadioBrongHome extends StatefulWidget {
   const RadioBrongHome({super.key});
 
@@ -347,7 +460,7 @@ class _RadioBrongHomeState extends State<RadioBrongHome>
     }
     _initWebView();
     _initPreloadWebView();
-    _listenToMediaButtons();
+    _configureMediaButtonActions();
     _startVideoStatePolling();
     _setupConnectivityListener();
     _loadCheckpoint();
@@ -1335,14 +1448,20 @@ class _RadioBrongHomeState extends State<RadioBrongHome>
           _currentIndex >= 0 &&
           _currentIndex < _tracks.length &&
           _tracks[_currentIndex].localPath == null) {
-        _audioHandler.play();
+        _audioHandler.updateExternalPlayback(
+          true,
+          _audioHandler.playbackState.value.updatePosition,
+        );
       }
     } else if (message.message == 'videoPaused') {
       if (!_isTransitioning &&
           _currentIndex >= 0 &&
           _currentIndex < _tracks.length &&
           _tracks[_currentIndex].localPath == null) {
-        _audioHandler.pause();
+        _audioHandler.updateExternalPlayback(
+          false,
+          _audioHandler.playbackState.value.updatePosition,
+        );
       }
     } else if (message.message.startsWith('soundcloudDuration:')) {
       final durationMilliseconds = int.tryParse(
@@ -1364,37 +1483,7 @@ class _RadioBrongHomeState extends State<RadioBrongHome>
     }
   }
 
-  void _listenToMediaButtons() {
-    bool? lastState;
-    _audioHandler.playbackState.listen((state) {
-      if (lastState == state.playing) return;
-      lastState = state.playing;
-
-      if (_currentIndex < 0 ||
-          _currentIndex >= _tracks.length ||
-          _tracks[_currentIndex].localPath != null) {
-        return;
-      }
-
-      final isSoundCloudTrack =
-          _currentIndex >= 0 &&
-          _currentIndex < _tracks.length &&
-          _tracks[_currentIndex].isSoundCloud;
-      if (state.playing) {
-        _webViewController.runJavaScript(
-          isSoundCloudTrack
-              ? "if (window._radioSoundCloudWidget) window._radioSoundCloudWidget.play();"
-              : "document.querySelector('video')?.play()",
-        );
-      } else {
-        _webViewController.runJavaScript(
-          isSoundCloudTrack
-              ? "if (window._radioSoundCloudWidget) window._radioSoundCloudWidget.pause();"
-              : "document.querySelector('video')?.pause()",
-        );
-      }
-    });
-
+  void _configureMediaButtonActions() {
     _audioHandler.onNotificationAction = (String action) {
       if (action == 'next') _nextTrack();
       if (action == 'previous') _prevTrack();
@@ -1412,6 +1501,22 @@ class _RadioBrongHomeState extends State<RadioBrongHome>
             unawaited(controller!.pause());
           }
         }
+      }
+      if ((action == 'play' || action == 'pause') &&
+          _currentIndex >= 0 &&
+          _currentIndex < _tracks.length &&
+          _tracks[_currentIndex].localPath == null) {
+        final isSoundCloudTrack = _tracks[_currentIndex].isSoundCloud;
+        final command = action == 'play' ? 'play' : 'pause';
+        unawaited(
+          _webViewController.runJavaScript(
+            isSoundCloudTrack
+                ? 'if (window._radioSoundCloudWidget) window._radioSoundCloudWidget.$command();'
+                : command == 'play'
+                ? "document.querySelector('video')?.play()"
+                : "document.querySelector('video')?.pause()",
+          ),
+        );
       }
       if (action.startsWith('seek:')) {
         final seconds = int.tryParse(action.split(':')[1]);
@@ -2405,23 +2510,23 @@ class _RadioBrongHomeState extends State<RadioBrongHome>
         const source = audioCtx.createMediaElementSource($videoElement);
         const gainNode = audioCtx.createGain();
         const destination = audioCtx.destination;
-        const lowAnalyser = audioCtx.createAnalyser();
         const midAnalyser = audioCtx.createAnalyser();
         const highAnalyser = audioCtx.createAnalyser();
-        lowAnalyser.fftSize = 2048;
+        const presenceAnalyser = audioCtx.createAnalyser();
         midAnalyser.fftSize = 2048;
         highAnalyser.fftSize = 2048;
-        const lowSamples = new Float32Array(lowAnalyser.fftSize);
+        presenceAnalyser.fftSize = 2048;
         const midSamples = new Float32Array(midAnalyser.fftSize);
         const highSamples = new Float32Array(highAnalyser.fftSize);
+        const presenceSamples = new Float32Array(presenceAnalyser.fftSize);
         const bandMixer = audioCtx.createGain();
         const levelGain = audioCtx.createGain();
         const limiter = audioCtx.createDynamicsCompressor();
         limiter.threshold.value = -2;
         limiter.knee.value = 0;
         limiter.ratio.value = 20;
-        limiter.attack.value = 0.003;
-        limiter.release.value = 0.15;
+        limiter.attack.value = 0.001;
+        limiter.release.value = 0.1;
         source.connect(gainNode);
 
         const lowPass = audioCtx.createBiquadFilter();
@@ -2441,8 +2546,7 @@ class _RadioBrongHomeState extends State<RadioBrongHome>
         gainNode.connect(lowPass);
         lowPass.connect(lowPassSecond);
         lowPassSecond.connect(lowCompressor);
-        lowCompressor.connect(lowAnalyser);
-        lowAnalyser.connect(lowBandGain);
+        lowCompressor.connect(lowBandGain);
         lowBandGain.connect(bandMixer);
 
         const midHighPass = audioCtx.createBiquadFilter();
@@ -2465,14 +2569,23 @@ class _RadioBrongHomeState extends State<RadioBrongHome>
         midCompressor.release.value = 0.25;
         const midBandGain = audioCtx.createGain();
         midBandGain.gain.value = 1.1;
+        const presenceHighPass = audioCtx.createBiquadFilter();
+        presenceHighPass.type = 'highpass';
+        presenceHighPass.frequency.value = 2000;
+        const presenceMeterGain = audioCtx.createGain();
+        presenceMeterGain.gain.value = 0;
         gainNode.connect(midHighPass);
         midHighPass.connect(midHighPassSecond);
         midHighPassSecond.connect(midLowPass);
         midLowPass.connect(midLowPassSecond);
         midLowPassSecond.connect(midCompressor);
-        midCompressor.connect(midAnalyser);
-        midAnalyser.connect(midBandGain);
-        midBandGain.connect(bandMixer);
+        midCompressor.connect(midBandGain);
+        midBandGain.connect(midAnalyser);
+        midAnalyser.connect(bandMixer);
+        midBandGain.connect(presenceHighPass);
+        presenceHighPass.connect(presenceAnalyser);
+        presenceAnalyser.connect(presenceMeterGain);
+        presenceMeterGain.connect(bandMixer);
 
         const highPass = audioCtx.createBiquadFilter();
         highPass.type = 'highpass';
@@ -2481,27 +2594,40 @@ class _RadioBrongHomeState extends State<RadioBrongHome>
         highPassSecond.type = 'highpass';
         highPassSecond.frequency.value = 4000;
         const highCompressor = audioCtx.createDynamicsCompressor();
-        highCompressor.threshold.value = -30;
-        highCompressor.knee.value = 18;
-        highCompressor.ratio.value = 4;
-        highCompressor.attack.value = 0.005;
-        highCompressor.release.value = 0.25;
+        highCompressor.threshold.value = -36;
+        highCompressor.knee.value = 12;
+        highCompressor.ratio.value = 8;
+        highCompressor.attack.value = 0.001;
+        highCompressor.release.value = 0.12;
         const highBandGain = audioCtx.createGain();
         highBandGain.gain.value = 0.88;
         gainNode.connect(highPass);
         highPass.connect(highPassSecond);
         highPassSecond.connect(highCompressor);
-        highCompressor.connect(highAnalyser);
-        highAnalyser.connect(highBandGain);
-        highBandGain.connect(bandMixer);
+        highCompressor.connect(highBandGain);
+        highBandGain.connect(highAnalyser);
+        highAnalyser.connect(bandMixer);
 
-        bandMixer.connect(levelGain);
+        const lowMidCut = audioCtx.createBiquadFilter();
+        lowMidCut.type = 'peaking';
+        lowMidCut.frequency.value = 220;
+        lowMidCut.Q.value = 0.75;
+        lowMidCut.gain.value = -3;
+        const midPresenceBoost = audioCtx.createBiquadFilter();
+        midPresenceBoost.type = 'peaking';
+        midPresenceBoost.frequency.value = 1000;
+        midPresenceBoost.Q.value = 0.7;
+        midPresenceBoost.gain.value = 3;
+        bandMixer.connect(lowMidCut);
+        lowMidCut.connect(midPresenceBoost);
+        midPresenceBoost.connect(levelGain);
         levelGain.connect(limiter);
         limiter.connect(destination);
 
         window._radioVolumeBooster = gainNode;
         let enhancerActive = false;
         let smoothedLevelGain = 1.0;
+        let smoothedWeightedRms = 0.0;
         window._radioSetAudioEnhancer = function(enabled) {
           if (enhancerActive === enabled) return;
           enhancerActive = enabled;
@@ -2524,33 +2650,43 @@ class _RadioBrongHomeState extends State<RadioBrongHome>
                 }
                 return Math.sqrt(sumSquares / samples.length);
               }
-              const lowRms = bandRms(lowAnalyser, lowSamples);
               const midRms = bandRms(midAnalyser, midSamples);
               const highRms = bandRms(highAnalyser, highSamples);
-              const weightedRms = Math.sqrt(
-                lowRms * lowRms * 0.8 +
-                midRms * midRms +
-                highRms * highRms * 1.2
+              const presenceRms = bandRms(
+                presenceAnalyser,
+                presenceSamples
               );
+              const weightedRms = Math.sqrt(
+                midRms * midRms +
+                presenceRms * presenceRms * 2.2 +
+                highRms * highRms * 3.2
+              );
+              const rmsTimeConstant = weightedRms > smoothedWeightedRms
+                ? 0.12
+                : 0.4;
+              smoothedWeightedRms += (weightedRms - smoothedWeightedRms) *
+                  (1 - Math.exp(-0.025 / rmsTimeConstant));
               const targetRms = 0.126;
-              const desiredGain = weightedRms < 0.00025
+              const desiredGain = smoothedWeightedRms < 0.00025
                 ? 1.0
-                : Math.max(0.0316, Math.min(31.6, targetRms / weightedRms));
-              const timeConstant = desiredGain > smoothedLevelGain ? 0.45 : 0.18;
+                : Math.max(0.0316, Math.min(4.0, targetRms / smoothedWeightedRms));
+              const reducingGain = desiredGain < smoothedLevelGain;
+              const timeConstant = reducingGain ? 0.12 : 0.8;
               smoothedLevelGain += (desiredGain - smoothedLevelGain) *
-                  (1 - Math.exp(-0.1 / timeConstant));
+                  (1 - Math.exp(-0.025 / timeConstant));
               levelGain.gain.setTargetAtTime(
                 smoothedLevelGain,
                 audioCtx.currentTime,
-                0.08
+                0.025
               );
-            }, 100);
+            }, 25);
           } else {
             if (window._radioAudioEnhancerTimer) {
               window.clearInterval(window._radioAudioEnhancerTimer);
               window._radioAudioEnhancerTimer = null;
             }
             smoothedLevelGain = 1.0;
+            smoothedWeightedRms = 0.0;
             levelGain.gain.setTargetAtTime(1.0, audioCtx.currentTime, 0.08);
             gainNode.connect(destination);
           }
@@ -3384,6 +3520,8 @@ class _RadioBrongHomeState extends State<RadioBrongHome>
                                   ),
                                 ),
                               ),
+                            if (_isChristmas)
+                              const Positioned.fill(child: SnowfallOverlay()),
                           ],
                         ),
                       ),
